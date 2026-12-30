@@ -18,10 +18,14 @@
       <svg width="24" height="24" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
     </button>
     <div id="sub"></div>
+    <div id="tools" role="toolbar" aria-label="Αλλαγή τραγουδιού" hidden>
+      <div class="crumb"><b id="toolsName"></b><button data-unsel aria-label="Κλείσιμο"><svg width="22" height="22" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg></button></div>
+      <div class="ops"><button data-move="-1">↑ Πάνω</button><button data-move="1">↓ Κάτω</button><button data-del>Σβήσε</button></div>
+    </div>
   </header>
   <main id="main"><div id="ptr" aria-hidden="true">Ανανέωση</div><div id="view"></div></main>
   <footer id="deck">
-    <div class="lab last"><span>Τελευταίο στη λίστα</span><span class="time"></span></div>
+    <div class="lab last"><span id="lastLabel">Τελευταίο στη λίστα</span><span class="time"></span></div>
     <div class="slot last" id="slotLast"></div>
     <div class="lab cand"><span>Σκέφτεσαι να προσθέσεις</span><span class="time"></span></div>
     <div class="slot cand" id="slotCand"></div>

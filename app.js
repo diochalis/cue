@@ -114,10 +114,12 @@ const slim = (t, album) => t && {
   id: t.id || t.uri, uri: t.uri, t: t.name, d: t.duration_ms, img: pic((album || t.album || t).images),
   a: (t.artists || []).map(a => a.name).join(', ') || t.show?.name || '', local: !!t.is_local
 };
+// Κρατάει τη θέση του στη λίστα, γιατί το Spotify μετακινεί με βάση τη θέση.
+const GONE = { id: '', uri: '', t: 'Μη διαθέσιμο', a: '', d: 0, img: '', local: true };
 const S = {
   me: null, liked: null, playlists: [], albums: null, artists: null,
   lists: {},            // περιεχόμενα ανά playlist: {snap, tracks} ή {snap, blocked}
-  target: ls.get('target'), cand: null, player: null, tab: 'playlists', q: '', err: null
+  target: ls.get('target'), cand: null, sel: null, player: null, tab: 'playlists', q: '', err: null
 };
 const targetList = () => S.lists[S.target?.id]?.tracks;
 const last = () => targetList()?.at(-1) || null;
@@ -136,19 +138,19 @@ async function syncLiked() {
 }
 const edits = {}; // αλλαγές που κάναμε εμείς όσο κατέβαινε η λίστα
 async function loadList(id, force) {
-  const meta = S.playlists.find(p => p.id === id), have = S.lists[id] ??= await load('list:' + id);
+  const meta = S.playlists.find(p => p.id === id), have = S.lists[id] ??= await load('list2:' + id);
   if (!force && have && meta && have.snap === meta.snap) return;
   const mark = edits[id];
   let rec;
   try {
     const items = await pages(`/playlists/${id}/items`);
-    rec = { snap: meta?.snap, tracks: items.map(i => slim(i.item || i.track)).filter(Boolean) };
+    rec = { snap: meta?.snap, tracks: items.map(i => slim(i.item || i.track) || GONE) };
   } catch (e) {
     if (e.status !== 403 && e.status !== 404) throw e;
     rec = { snap: meta?.snap, blocked: true };
   }
-  if (edits[id] !== mark) return; // στείλαμε τραγούδι στο μεταξύ: το πιάνει ο επόμενος συγχρονισμός
-  S.lists[id] = rec; save('list:' + id, rec);
+  if (edits[id] !== mark || queue.length || running) return; // στείλαμε τραγούδι στο μεταξύ: το πιάνει ο επόμενος συγχρονισμός
+  S.lists[id] = rec; save('list2:' + id, rec);
 }
 async function syncPlaylists() {
   const raw = (await pages('/me/playlists')).filter(Boolean);
@@ -200,7 +202,7 @@ async function prefetch() {
   try {
     for (const p of [...S.playlists]) {
       if (document.hidden) break;
-      const h = S.lists[p.id] ??= await load('list:' + p.id);
+      const h = S.lists[p.id] ??= await load('list2:' + p.id);
       if (h?.snap === p.snap) continue;
       await loadList(p.id); await sleep(300);
     }
@@ -243,7 +245,7 @@ function withController(uri, cb) {
       if (!P.slot || (d.playingURI && d.playingURI !== P.uri)) return;
       const was = P.on; P.on = !d.isPaused;
       if (P.on) clearTimeout(P.timer);
-      const lab = document.querySelector(`.lab.${P.slot} .time`);
+      const lab = document.querySelector(`.lab.${P.slot === 'cand' ? 'cand' : 'last'} .time`);
       lab.textContent = d.duration ? `${mmss(d.position)} / ${mmss(d.duration)}` : '';
       if (was !== P.on) paintState();
     });
@@ -265,7 +267,7 @@ function preview(track, slot) {
     P.timer = setTimeout(() => { if (!P.on && P.uri === track.uri) toast('Αν δεν ακούς κάτι, πάτα ▶ στον player του Spotify κάτω.'); }, 3500);
   });
 }
-function stopPreview() { P.slot = null; P.uri = null; P.on = false; paintDeck(); }
+function stopPreview() { if (P.on) P.ctl?.pause(); clearTimeout(P.timer); P.slot = null; P.uri = null; P.on = false; paintDeck(); }
 
 /* ---------- Αποστολή ---------- */
 let sending = false;
@@ -274,10 +276,11 @@ async function send() {
   if (!t || !target || sending) return;
   sending = true; paintDeck();
   try {
+    if (running) await running; // πρώτα οι αλλαγές που εκκρεμούν
     await api(`/playlists/${target.id}/items`, { method: 'POST', body: { uris: [t.uri] } });
-    edits[target.id] = (edits[target.id] || 0) + 1;
+    bump(target.id);
     const l = S.lists[target.id];
-    if (l?.tracks) { l.tracks.push(t); l.snap = null; save('list:' + target.id, l); }
+    if (l?.tracks) { l.tracks.push(t); l.snap = null; save('list2:' + target.id, l); }
     if (S.cand === t) S.cand = null;
     if (P.uri === t.uri && P.slot === 'cand' && S.target.id === target.id) {
       const time = $('.lab.cand .time'); $('.lab.last .time').textContent = time.textContent; time.textContent = '';
@@ -290,6 +293,98 @@ async function send() {
     if (e instanceof TypeError) loadList(target.id, true).then(render, () => {});
   } finally { sending = false; render(); }
 }
+
+/* ---------- Αλλαγές στο playlist: σβήσιμο και μετακίνηση ----------
+   Η οθόνη αλλάζει αμέσως και οι κλήσεις φεύγουν μία μία με τη σειρά.
+   Το base είναι η λίστα όπως την ξέρει το Spotify, για να μην πειράξουμε λάθος θέση. */
+const queue = [];
+let running = null, base = null;
+const bump = id => { edits[id] = (edits[id] || 0) + 1; };
+const uris = l => l.map(t => t.uri);
+function applyOp(l, o) {
+  if (o.type === 'move') l.splice(o.to, 0, l.splice(o.from, 1)[0]);
+  else if (o.type === 'del') l.splice(o.at, 1);
+  else l.splice(o.at, 0, o.track || o.uri);
+}
+function edit(op) {
+  const id = S.target.id, l = S.lists[id];
+  if (!l?.tracks || sending) return false;
+  if (!running) base = { id, snap: l.snap, uris: uris(l.tracks) };
+  const tail = queue.at(-1);
+  if (op.type === 'move' && tail?.type === 'move' && tail.to === op.from) tail.to = op.to;
+  else queue.push({ ...op });
+  applyOp(l.tracks, op); bump(id);
+  running ??= drain(id).finally(() => { running = null; bump(id); });
+  return true;
+}
+async function drain(id) {
+  const root = `/playlists/${id}`, l = S.lists[id], b = base;
+  let first = true;
+  try {
+    while (queue.length) {
+      // περιμένουμε να τελειώσουν τα συνεχόμενα πατήματα, ώστε να φύγει μία μόνο μετακίνηση
+      while (queue[0].type === 'move' && queue.length === 1) { const to = queue[0].to; await sleep(500); if (queue[0].to === to && !holding) break; }
+      const o = queue.shift();
+      if (o.type === 'move' && o.from === o.to) continue;
+      if (first) {
+        const now = (await api(`${root}?fields=snapshot_id`)).snapshot_id;
+        if (now !== b.snap) {
+          const real = (await pages(`${root}/items`)).map(i => slim(i.item || i.track)?.uri || '');
+          if (real.join() !== b.uris.join()) throw Object.assign(new Error('changed'), { changed: true });
+        }
+        b.snap = now; first = false;
+      }
+      let r;
+      if (o.type === 'move') {
+        r = await api(`${root}/items`, { method: 'PUT', body: { range_start: o.from, range_length: 1, insert_before: o.to > o.from ? o.to + 1 : o.to, snapshot_id: b.snap } });
+      } else if (o.type === 'del') {
+        const uri = b.uris[o.at], again = b.uris.flatMap((u, i) => u === uri && i !== o.at ? [i > o.at ? i - 1 : i] : []);
+        r = await api(`${root}/items`, { method: 'DELETE', body: { items: [{ uri }], snapshot_id: b.snap } });
+        // το Spotify σβήνει όλα τα αντίγραφα: ξαναβάζουμε τα υπόλοιπα στη θέση τους
+        for (const position of again) r = await api(`${root}/items`, { method: 'POST', body: { uris: [uri], position } });
+      } else r = await api(`${root}/items`, { method: 'POST', body: { uris: [o.track.uri], position: o.at } });
+      applyOp(b.uris, { ...o, track: null, uri: o.track?.uri });
+      b.snap = r?.snapshot_id || null;
+    }
+    l.snap = b.snap; save('list2:' + id, l);
+  } catch (e) {
+    queue.length = 0; S.sel = null; l.snap = null;
+    toast(e.changed ? 'Το playlist είχε αλλάξει στο Spotify. Το ξαναφόρτωσα, δοκίμασε πάλι.' : 'Η αλλαγή δεν ολοκληρώθηκε. ' + explain(e));
+    setTimeout(() => loadList(id, true).then(render, () => {}));
+  }
+}
+const selected = () => { const t = S.sel && targetList()?.[S.sel.i]; return t && t.uri === S.sel.uri ? t : S.sel = null; };
+function moveSel(dir) {
+  const t = selected(); if (!t) return false;
+  const from = S.sel.i, to = from + dir;
+  if (to < 0 || to >= targetList().length || !edit({ type: 'move', from, to })) return false;
+  S.sel.i = to; render();
+  document.querySelector('.r.sel')?.scrollIntoView({ block: 'nearest' });
+  return true;
+}
+function deleteSel() {
+  const t = selected(); if (!t) return;
+  const at = S.sel.i, id = S.target.id;
+  if (!t.uri || !edit({ type: 'del', at })) return;
+  S.sel = null; render();
+  toast(`Σβήστηκε: ${t.t}`, t.local ? null : () => {
+    if (S.target?.id !== id) return toast('Άλλαξες playlist, η αναίρεση δεν γίνεται πια.');
+    if (edit({ type: 'ins', at: Math.min(at, targetList().length), track: t })) render();
+  });
+}
+// Κρατώντας πατημένο το βελάκι, το τραγούδι συνεχίζει να ανεβαίνει ή να κατεβαίνει.
+let holding = false, holdTimer;
+function stopHold() { holding = false; clearTimeout(holdTimer); }
+$('#tools').addEventListener('pointerdown', e => {
+  const b = e.target.closest('[data-move]'); if (!b) return;
+  stopHold(); holding = true;
+  const dir = +b.dataset.move;
+  const step = wait => { if (moveSel(dir)) holdTimer = setTimeout(step, wait, 110); else stopHold(); };
+  step(450);
+});
+for (const ev of ['pointerup', 'pointercancel', 'blur']) window.addEventListener(ev, stopHold);
+document.addEventListener('visibilitychange', stopHold);
+$('#tools').addEventListener('contextmenu', e => e.preventDefault());
 
 /* ---------- Οθόνες ---------- */
 const PLAY = '<svg class="pl" width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 2l10 6-10 6z" fill="currentColor"/></svg><svg class="pa" width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 2h3.5v12H3zM9.5 2H13v12H9.5z" fill="currentColor"/></svg>';
@@ -320,12 +415,16 @@ function render() {
   $('#navLib').toggleAttribute('aria-current', r.kind !== 'target');
   $('#navPl').toggleAttribute('aria-current', r.kind === 'target');
   shown = [];
+  if (r.kind !== 'target') { S.sel = null; if (P.slot === 'list') stopPreview(); }
   let html;
   if (r.kind === 'home') html = home(key !== viewKey);
   else if (r.kind === 'target') html = targetView();
   else html = collection(r);
   if (S.err) html = `<p class="warn" style="padding:8px 16px">${esc(S.err)}</p>` + html;
   $('#view').innerHTML = html;
+  const pick = r.kind === 'target' && selected();
+  $('#tools').hidden = !pick;
+  if (pick) { $('#toolsName').textContent = pick.t; $('#tools [data-del]').disabled = !pick.uri; }
   viewKey = key; main.scrollTop = keep;
   paintDeck();
 }
@@ -390,8 +489,11 @@ function targetView() {
   if (!l) { $('#sub').innerHTML = ''; return note('Φορτώνει…'); }
   const at = nowIndex(l), left = l.length - at - 1, sh = at >= 0 && S.player.shuffle;
   $('#sub').innerHTML = `<div class="sum">${songs(l.length)}${at >= 0 && !sh ? ` · ${left === 1 ? 'απομένει 1' : 'απομένουν ' + left} μετά από αυτό` : ''}</div>` +
+    (l.length && !selected() ? '<div class="sum">Πάτα ένα τραγούδι για να το μετακινήσεις ή να το σβήσεις.</div>' : '') +
     (sh ? '<div class="warn">Η τυχαία αναπαραγωγή είναι ανοιχτή. Κλείσε την στο Spotify για να παίζουν με τη σειρά.</div>' : '');
-  return l.map((t, i) => `<div class="r ${!sh && i < at ? 'done' : ''}"><span class="n">${i + 1}</span>${art(t.img)}<div class="t"><b>${esc(t.t)}</b><span>${esc(t.a)}</span></div>${i === at ? '<span class="tag">Παίζει τώρα</span>' : i === l.length - 1 ? '<span class="tag z">Τελευταίο</span>' : ''}</div>`).join('') || note('Το playlist είναι άδειο. Στείλε το πρώτο τραγούδι.');
+  if (!l.length) return note('Το playlist είναι άδειο. Στείλε το πρώτο τραγούδι.');
+  const sel = selected() ? S.sel.i : -1;
+  return l.map((t, i) => `<div class="r pick ${!sh && i < at ? 'done' : ''} ${i === sel ? 'sel' : ''}"><button class="hit" data-sel="${i}" aria-pressed="${i === sel}"><span class="n">${i + 1}</span>${art(t.img)}<div class="t"><b>${esc(t.t)}</b><span>${esc(t.a)}</span>${i === at ? '<em class="nowp">Παίζει τώρα</em>' : i === l.length - 1 ? '<em>Τελευταίο</em>' : ''}</div></button>${playBtn(t, `data-slot="list" data-at="${i}"`)}</div>`).join('');
 }
 
 function slotHtml(t, slot, empty) {
@@ -399,7 +501,10 @@ function slotHtml(t, slot, empty) {
 }
 function paintDeck() {
   const l = last();
-  if (P.slot === 'last' && P.uri !== l?.uri) { P.ctl?.pause(); P.slot = P.uri = null; P.on = false; $('.lab.last .time').textContent = ''; }
+  if ((P.slot === 'last' && P.uri !== l?.uri) || (P.slot === 'list' && targetList() && !targetList().some(t => t.uri === P.uri))) {
+    P.ctl?.pause(); clearTimeout(P.timer); P.slot = P.uri = null; P.on = false; $('.lab.last .time').textContent = '';
+  }
+  $('#lastLabel').textContent = P.slot === 'list' ? 'Ακούς από το playlist' : 'Τελευταίο στη λίστα';
   $('#slotLast').innerHTML = slotHtml(l, 'last', !S.target ? 'Διάλεξε playlist πάνω.' : targetList() ? 'Το playlist είναι άδειο.' : S.lists[S.target.id]?.blocked ? 'Δεν διαβάζεται αυτό το playlist.' : 'Φορτώνει…');
   $('#slotCand').innerHTML = slotHtml(S.cand, 'cand', 'Πάτα ▶ σε ένα τραγούδι της βιβλιοθήκης.');
   $('#deck').dataset.slot = P.slot || '';
@@ -414,7 +519,7 @@ function paintState() {
     n.classList.toggle('in', inSet.has(n.dataset.uri));
     n.classList.toggle('cur', S.cand?.uri === n.dataset.uri);
   });
-  document.querySelectorAll('.pb').forEach(n => n.classList.toggle('on', P.on && P.slot === (n.dataset.slot || 'cand') && P.uri === n.dataset.uri));
+  document.querySelectorAll('.pb').forEach(n => n.classList.toggle('on', P.on && (P.slot === (n.dataset.slot || 'cand') || (P.slot === 'last' && n.dataset.slot === 'list')) && P.uri === n.dataset.uri));
 }
 
 async function openRoute() {
@@ -435,7 +540,9 @@ async function openRoute() {
     render();
   } catch (e) { if (ls.get('token')) { toast(explain(e)); if (location.hash.includes(r.id)) $('#view').innerHTML = note(explain(e)); } }
 }
-function setTarget(p, quiet) {
+async function setTarget(p, quiet) {
+  if (!quiet && running) await running;
+  if (!quiet) { S.sel = null; if (P.slot !== 'cand') stopPreview(); }
   S.target = { id: p.id, uri: p.uri, name: p.name }; ls.set('target', S.target);
   if (!quiet) { render(); loadList(p.id).then(render, e => toast(explain(e))); }
 }
@@ -446,10 +553,13 @@ function openPicker() {
     '<div class="row"><button class="btn" data-sync>Ανανέωση</button><button class="btn" data-logout>Αποσύνδεση</button></div>';
   if (!$('#picker').open) $('#picker').showModal();
 }
-let toastTimer;
-function toast(s) {
-  const t = $('#toast'); t.textContent = s; t.classList.add('show');
-  clearTimeout(toastTimer); toastTimer = setTimeout(() => t.classList.remove('show'), 3500);
+let toastTimer, undo = null;
+function hideToast() { undo = null; $('#toast').classList.remove('show', 'act'); }
+function toast(s, onUndo) {
+  const t = $('#toast'); undo = onUndo || null;
+  t.innerHTML = `<span>${esc(s)}</span>${undo ? '<button id="undo">Αναίρεση</button>' : ''}`;
+  t.classList.add('show'); t.classList.toggle('act', !!undo);
+  clearTimeout(toastTimer); toastTimer = setTimeout(hideToast, undo ? 7000 : 3500);
 }
 function showSetup(msg) {
   $('#app').hidden = true; const s = $('#setup'); s.hidden = false;
@@ -473,8 +583,14 @@ function showSetup(msg) {
 document.addEventListener('click', e => {
   const b = e.target.closest('button'); if (!b) return;
   const d = b.dataset;
-  if (d.slot) preview(d.slot === 'last' ? last() : S.cand, d.slot);
+  if (d.slot === 'list') { const t = targetList()[d.at]; preview(t, t.uri === last()?.uri ? 'last' : 'list'); }
+  else if (d.slot) preview(d.slot === 'last' ? last() : S.cand, d.slot);
   else if (d.i) preview(shown[d.i], 'cand');
+  else if (d.sel) { const i = +d.sel, t = targetList()[i]; S.sel = S.sel?.i === i ? null : { i, uri: t.uri }; render(); }
+  else if (d.move) { if (e.detail === 0) moveSel(+d.move); } // πληκτρολόγιο· η αφή περνά από το pointerdown
+  else if ('del' in d) deleteSel();
+  else if ('unsel' in d) { S.sel = null; render(); }
+  else if (b.id === 'undo') { const f = undo; hideToast(); f?.(); }
   else if (d.tab) { S.tab = d.tab; $('#main').scrollTop = 0; render(); }
   else if ('back' in d) history.length > 1 ? history.back() : location.hash = '#/';
   else if (b.id === 'target') openPicker();
@@ -519,7 +635,7 @@ async function start() {
   if (!ls.get('token')) return showSetup();
   $('#app').hidden = false;
   loadEmbedScript();
-  const [me, liked, pl, al, ar, tl] = await Promise.all(['me', 'liked', 'playlists', 'albums', 'artists', 'list:' + S.target?.id].map(load));
+  const [me, liked, pl, al, ar, tl] = await Promise.all(['me', 'liked', 'playlists', 'albums', 'artists', 'list2:' + S.target?.id].map(load));
   Object.assign(S, { me, liked, playlists: pl || [], albums: al, artists: ar });
   if (tl) S.lists[S.target.id] = tl;
   render();
